@@ -1,0 +1,214 @@
+# Check, build once, deploy to dev, test dev, deploy the same image to prod, test prod.
+# No manual approval: every step must pass before the next one starts (see auto-update.md
+# and workflows-and-tests.md).
+#
+# Flow: push to main (image, file or manifest changes only) / manual run
+#   check -> build -> deploy dev -> verify dev -> deploy prod -> verify prod -> Slack
+#
+# Prerequisite (one-time, repo settings): the environments "dev" and "prod" exist and
+# allow only "main".
+name: Build and deploy security.txt on NAIS
+on:
+  push:
+    branches:
+      - main
+    # The image inputs (COPY lines in the Dockerfile), the manifests, and what this
+    # workflow runs. Lint tools (requirements-lint.txt, tools/) do not start a deploy.
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "nginx/**"
+      - "well-known/**"
+      - ".nais/dev.yaml"
+      - ".nais/prod.yaml"
+      - "config/**"
+      - "scripts/check_security_txt.py"
+      - "scripts/requirements.txt"
+      - "scripts/smoke_test.sh"
+      - "scripts/notify_slack.sh"
+      - ".github/workflows/main.yaml"
+  workflow_dispatch:         # manual rebuild: gh workflow run main.yaml
+
+# A newer run supersedes an older one, so an outdated image is never promoted to prod.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  check:
+    name: Check security.txt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the validator (pinned with hashes)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r scripts/requirements.txt
+      # Same check as in the PR, run again because time has passed since the PR:
+      # Expires and the key must still be valid for at least BLOCK_DAYS
+      # (config/security-txt.env).
+      - name: Check security.txt, the key and the prod manifest
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" scripts/check_security_txt.py --manifest .nais/prod.yaml
+
+  build:
+    name: Build and push image
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write   # nais/docker-build-push: OIDC login to GAR (push) and image signing (salsa)
+    outputs:
+      image: ${{ steps.docker-build-push.outputs.image }}
+      telemetry: ${{ steps.docker-build-push.outputs.telemetry }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push image and SBOM to OCI registry
+        uses: nais/docker-build-push@2cbd64fdee88210aa12d6e871b4672f036a55ee7 # v1.0.2
+        id: docker-build-push
+        with:
+          team: isoc
+          identity_provider: ${{ secrets.NAIS_WORKLOAD_IDENTITY_PROVIDER }}
+          project_id: ${{ vars.NAIS_MANAGEMENT_PROJECT_ID }}
+      - name: Show image in run summary
+        env:
+          IMAGE: ${{ steps.docker-build-push.outputs.image }}
+        run: |
+          echo "Built image: \`${IMAGE}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-dev:
+    name: Deploy to dev
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write   # nais/deploy: OIDC login to the Nais deploy API
+    environment:
+      name: dev
+      url: https://security-txt.ekstern.dev.nav.no/.well-known/security.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Deploy to dev-gcp
+        uses: nais/deploy/actions/deploy@427e29c94d911626a023a76f402f6dcae1f840b7 # v3
+        env:
+          CLUSTER: dev-gcp
+          RESOURCE: .nais/dev.yaml
+          WORKLOAD_IMAGE: ${{ needs.build.outputs.image }}
+          TELEMETRY: ${{ needs.build.outputs.telemetry }}
+
+  verify-dev:
+    name: Verify dev
+    needs: deploy-dev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # nais/deploy waits for the rollout. The ingress can need a little longer.
+      - name: Dev ingresses serve the files from this commit
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            scripts/smoke_test.sh live .nais/dev.yaml && exit 0
+            echo "Attempt ${attempt} failed, retrying in 20 s"; sleep 20
+          done
+          exit 1
+
+  deploy-prod:
+    name: Deploy to prod
+    needs: [build, verify-dev]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write   # nais/deploy: OIDC login to the Nais deploy API
+    environment:
+      name: prod
+      url: https://www.nav.no/.well-known/security.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Deploy to prod-gcp
+        uses: nais/deploy/actions/deploy@427e29c94d911626a023a76f402f6dcae1f840b7 # v3
+        env:
+          CLUSTER: prod-gcp
+          RESOURCE: .nais/prod.yaml
+          WORKLOAD_IMAGE: ${{ needs.build.outputs.image }}
+          TELEMETRY: ${{ needs.build.outputs.telemetry }}
+
+  verify-prod:
+    name: Verify prod
+    needs: deploy-prod
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Every prod ingress serves the files from this commit. Subdomains that redirect to
+      # us (option a) are checked by the daily workflow, not here: they are not ours to fix.
+      - name: Prod ingresses serve the files from this commit
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            scripts/smoke_test.sh live .nais/prod.yaml && exit 0
+            echo "Attempt ${attempt} failed, retrying in 20 s"; sleep 20
+          done
+          exit 1
+
+  notify:
+    name: Slack
+    needs: [check, build, deploy-dev, verify-dev, deploy-prod, verify-prod]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # All values are passed as environment variables and only used as data.
+      - name: Post the result
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          IMAGE: ${{ needs.build.outputs.image }}
+          R_CHECK: ${{ needs.check.result }}
+          R_BUILD: ${{ needs.build.result }}
+          R_DEV: ${{ needs.deploy-dev.result }}
+          R_VDEV: ${{ needs.verify-dev.result }}
+          R_PROD: ${{ needs.deploy-prod.result }}
+          R_VPROD: ${{ needs.verify-prod.result }}
+        run: |
+          icon() { case "$1" in success) echo "✅";; skipped) echo "⏭️";; cancelled) echo "⚪";; *) echo "❌";; esac; }
+          if [[ "$R_VPROD" == success ]]; then
+            head="✅ security.txt deployed to prod"
+          elif [[ "$R_CHECK$R_BUILD$R_DEV$R_VDEV$R_PROD$R_VPROD" == *cancelled* ]]; then
+            echo "Cancelled by a newer run, no message."; exit 0
+          else
+            head="❌ security.txt deploy failed"
+          fi
+          steps="$(icon "$R_CHECK") check  $(icon "$R_BUILD") build  $(icon "$R_DEV") dev  $(icon "$R_VDEV") verify dev  $(icon "$R_PROD") prod  $(icon "$R_VPROD") verify prod"
+          msg="$(printf '%s\n' "${head} (commit ${SHA:0:7} by ${ACTOR})" "$steps" "Image: ${IMAGE:-none}" "$RUN_URL")"
+          scripts/notify_slack.sh "$msg"

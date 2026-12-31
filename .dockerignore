@@ -1,0 +1,5 @@
+# Allowlist: only the files the Dockerfile copies are sent to the build.
+*
+!nginx/nginx.conf
+!well-known/security.txt
+!well-known/gpg-key.txt

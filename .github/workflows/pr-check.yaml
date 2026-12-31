@@ -1,0 +1,180 @@
+# Runs on every pull request to main. Nothing is pushed or deployed from this workflow.
+# All five jobs are required status checks (see repo-setup.md).
+# What each job checks: workflows-and-tests.md.
+name: PR check
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:   # manual re-run on a branch: gh workflow run pr-check.yaml --ref <branch>
+
+permissions: {}
+
+concurrency:
+  group: pr-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # hadolint: the version is pinned (by digest) inside the action; Dependabot updates the action.
+      - name: Lint Dockerfile (hadolint)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+      # zizmor and shellcheck: pinned with hashes in scripts/requirements-lint.txt (Dependabot: pip).
+      - name: Install lint tools (pinned with hashes)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r scripts/requirements-lint.txt
+      # actionlint: pinned in tools/go.mod, hashes in tools/go.sum (Dependabot: gomod).
+      - name: Build actionlint (pinned in tools/go.mod)
+        env:
+          GOFLAGS: -mod=readonly
+        run: |
+          if [[ ! -f tools/go.sum ]]; then
+            echo "::error file=tools/go.mod::tools/go.sum is missing. Run 'cd tools && go mod tidy' and commit go.sum (repo-setup.md)."
+            exit 1
+          fi
+          go build -C tools -o "$RUNNER_TEMP/lint/bin/actionlint" github.com/rhysd/actionlint/cmd/actionlint
+      - name: Lint workflows (actionlint)
+        run: |
+          "$RUNNER_TEMP/lint/bin/actionlint" -shellcheck "$RUNNER_TEMP/lint/bin/shellcheck" .github/workflows/*.yaml
+      - name: Audit workflows (zizmor)
+        env:
+          GH_TOKEN: ${{ github.token }}   # online audits (e.g. ref-version-mismatch) read public action repos
+        run: |
+          "$RUNNER_TEMP/lint/bin/zizmor" --format github .github/
+      - name: Lint shell scripts (shellcheck)
+        run: |
+          "$RUNNER_TEMP/lint/bin/shellcheck" scripts/*.sh
+      - name: No private key material in the repository
+        run: |
+          # The pattern cannot match itself, so no file needs to be excluded.
+          if git grep -nIE -e '-----BEGIN [A-Z ]*PRIVATE KEY'; then
+            echo "::error::Private key material found. Remove it, and rotate the key."
+            exit 1
+          fi
+
+  security-txt:
+    name: security.txt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the validator (pinned with hashes)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r scripts/requirements.txt
+      # RFC 9116 (sectxt), Expires and key valid >= BLOCK_DAYS (config/security-txt.env),
+      # signature (if signed), ingresses in prod.yaml match Canonical and Encryption.
+      - name: Check security.txt, the key and the prod manifest
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" scripts/check_security_txt.py --manifest .nais/prod.yaml
+
+  build:
+    name: Build and smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # cosign: the version is pinned inside the installer action; Dependabot updates the action.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # The base image must be signed by Chainguard's release workflow. This is what makes
+      # it safe to merge Digestabot pull requests without a human review.
+      - name: Verify the base image signature (cosign)
+        run: |
+          set -euo pipefail
+          image="$(sed -n -E 's/^FROM ([^ ]+@sha256:[0-9a-f]{64}).*/\1/p' Dockerfile)"
+          [[ -n "$image" ]] || { echo "::error::No FROM line pinned by digest"; exit 1; }
+          cosign verify \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity=https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main \
+            "$image" > /dev/null
+          echo "Signature verified: \`${image}\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build image (no push)
+        run: docker build --tag security-txt:pr .
+      - name: Run with NAIS-like restrictions
+        run: |
+          docker run -d --name security-txt -p 127.0.0.1:8080:8080 \
+            --user 1069:1069 --read-only --tmpfs /tmp:rw,size=16m,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges --memory 64m \
+            security-txt:pr
+      - name: Smoke test
+        run: scripts/smoke_test.sh container http://127.0.0.1:8080
+      - name: Access log test
+        run: docker logs security-txt 2>&1 | scripts/check_access_log.py
+      - name: Container logs
+        if: always()
+        run: docker logs security-txt || true
+
+  digest-guard:
+    name: Digest PR guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Digestabot pull requests are merged without a human review. For them, the diff
+      # must only change digests on FROM lines. Other pull requests pass this check.
+      - name: Only digests changed (branch update-digests)
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$HEAD_REF" == "update-digests" ]]; then
+            scripts/verify_digest_pr.sh "$BASE_SHA" "$HEAD_SHA"
+          else
+            echo "Not a Digestabot pull request. Nothing to check."
+          fi
+
+  signed-commits:
+    name: Signed commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read   # list the commits of the pull request
+    steps:
+      # The ruleset "main: checks" (required_signatures) blocks the merge anyway. This
+      # job shows which commits are the problem, early, with a fix.
+      - name: Every commit in the pull request has a verified signature
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          unsigned="$(gh api --paginate "repos/${REPO}/pulls/${PR}/commits" --jq '
+            .[] | select(.commit.verification.verified != true)
+            | "\(.sha[0:12])  reason: \(.commit.verification.reason)  \(.commit.message | split("\n")[0])"')"
+          if [[ -n "$unsigned" ]]; then
+            echo "::error::Commits without a verified signature. Sign them and force-push (workflows-and-tests.md, \"Signed commits\"):"
+            echo "$unsigned"
+            exit 1
+          fi
+          echo "All commits have verified signatures."

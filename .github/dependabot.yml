@@ -1,0 +1,69 @@
+# Every tool the workflows use is pinned and updated by a pull request:
+#   github-actions  all actions, pinned to a full commit SHA. This also updates the
+#                   tools pinned inside actions: hadolint (hadolint-action), cosign
+#                   (cosign-installer), Digestabot, nais/*.
+#   pip             scripts/requirements.txt (sectxt) and scripts/requirements-lint.txt
+#                   (zizmor, shellcheck), pinned with hashes (pip-compile).
+#   gomod           tools/go.mod + go.sum (actionlint).
+# The base image is not here: its tag (latest) never changes. Digestabot updates its
+# digest (digestabot.yaml).
+# Dependabot pull requests are reviewed and merged by a person, and Dependabot signs its
+# commits (required on main). Only Digestabot pull requests are merged automatically.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /                      # covers .github/workflows/*
+    schedule:
+      interval: daily
+      time: "05:00"
+      timezone: Europe/Oslo
+    # Supply-chain safety: wait 7 days before proposing a new release.
+    # Security updates are not delayed by the cooldown.
+    # nais/* is excluded: Nais moves its floating tags (v0, v3) often, and the PR check
+    # (zizmor ref-version-mismatch) fails on every PR until the pinned SHA matches the tag again.
+    cooldown:
+      default-days: 7
+      exclude: ["nais/*"]
+    groups:
+      nais:
+        patterns: ["nais/*"]
+      actions-minor-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies", "github-actions"]
+    commit-message:
+      prefix: "deps(actions)"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: pip
+    directory: /scripts               # requirements*.in -> requirements*.txt (pip-compile, hashes)
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Europe/Oslo
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+    labels: ["dependencies", "python"]
+    commit-message:
+      prefix: "deps(python)"
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: gomod
+    directory: /tools                 # go.mod + go.sum (actionlint)
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Europe/Oslo
+    cooldown:
+      default-days: 7
+    groups:
+      go-tools:
+        patterns: ["*"]
+    labels: ["dependencies", "go"]
+    commit-message:
+      prefix: "deps(go)"
+    open-pull-requests-limit: 2

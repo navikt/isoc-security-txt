@@ -1,0 +1,50 @@
+apiVersion: nais.io/v1alpha1
+kind: Application
+metadata:
+  name: security-txt
+  namespace: isoc
+  labels:
+    team: isoc
+spec:
+  port: 8080
+  # Only exact file paths. Never route a whole directory such as /.well-known/ here:
+  # other apps own other files under /.well-known/ on these hosts.
+  # Every .../security.txt ingress needs a matching Canonical line in security.txt
+  # (checked by scripts/check_security_txt.py). Option b in README.md adds lines here.
+  ingresses:
+    - https://www.nav.no/.well-known/security.txt
+    - https://www.nav.no/.well-known/gpg-key.txt
+    - https://nav.no/.well-known/security.txt
+    - https://nav.no/.well-known/gpg-key.txt
+
+  # No inbound or outbound traffic to or from other apps. nginx only answers the ingress.
+  accessPolicy:
+    inbound:
+      rules: []
+    outbound:
+      rules: []
+
+  liveness:
+    path: /isalive
+    initialDelay: 2
+    periodSeconds: 10
+
+  readiness:
+    path: /isready
+    initialDelay: 2
+    periodSeconds: 10
+
+  prometheus:
+    enabled: false
+
+  replicas:
+    min: 2
+    max: 4
+
+  # No limits.cpu (CPU throttling), per Nav platform standard.
+  resources:
+    limits:
+      memory: "64Mi"
+    requests:
+      cpu: "10m"
+      memory: "32Mi"

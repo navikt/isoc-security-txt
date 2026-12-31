@@ -1,0 +1,4 @@
+# The security.txt validator used by scripts/check_security_txt.py. Pinned with hashes
+# in requirements.txt, updated by Dependabot (pip ecosystem, directory /scripts):
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o scripts/requirements.txt scripts/requirements.in
+sectxt==0.9.8

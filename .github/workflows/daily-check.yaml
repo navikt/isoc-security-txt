@@ -1,0 +1,229 @@
+# Daily health check of security.txt. What each job does: workflows-and-tests.md.
+#
+#   check          Expires and key expiry in main, RFC 9116, manifest vs. Canonical.
+#                  Decides (renew_expires, renew_key, new_expires) from
+#                  config/security-txt.env. No thresholds are written in this file.
+#   live           Every prod ingress and every Canonical URL (also subdomains that
+#                  redirect to us) serves the security.txt in main
+#   extend-expiry  renew_expires: opens or updates the PR "extend-expiry" with
+#                  new_expires. A person must review and merge it.
+#   key-expiry     renew_key: opens or updates an issue. Only the key holder can extend
+#                  a key, so there is nothing for a bot to change.
+#   notify         Slack (#isoc-gitops) when something needs a person
+name: Daily security.txt check
+on:
+  schedule:
+    - cron: "37 5 * * *"   # daily 05:37 UTC (06:37 / 07:37 Oslo)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check expiry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.check.outputs.signed }}
+      expires: ${{ steps.check.outputs.expires }}
+      expires_days: ${{ steps.check.outputs.expires_days }}
+      key_expires: ${{ steps.check.outputs.key_expires }}
+      key_expires_days: ${{ steps.check.outputs.key_expires_days }}
+      key_fingerprint: ${{ steps.check.outputs.key_fingerprint }}
+      block_days: ${{ steps.check.outputs.block_days }}
+      renew_expires: ${{ steps.check.outputs.renew_expires }}
+      renew_key: ${{ steps.check.outputs.renew_key }}
+      new_expires: ${{ steps.check.outputs.new_expires }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the validator (pinned with hashes)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r scripts/requirements.txt
+      # --report-only: report the days left and decide what to do, fail only on
+      # structural errors.
+      - name: Check security.txt and the key
+        id: check
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" scripts/check_security_txt.py \
+            --report-only --manifest .nais/prod.yaml
+
+  live:
+    name: Check live URLs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prod ingresses and Canonical URLs serve the security.txt in main
+        run: scripts/smoke_test.sh live .nais/prod.yaml --with-redirects
+
+  extend-expiry:
+    name: Propose a new Expires
+    needs: check
+    if: needs.check.outputs.renew_expires == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: bot   # App key: the PR must start the PR checks, which GITHUB_TOKEN cannot
+    permissions:
+      contents: read
+    outputs:
+      operation: ${{ steps.pr.outputs.pull-request-operation }}
+      number: ${{ steps.pr.outputs.pull-request-number }}
+    steps:
+      - name: Get a token for the bot App
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A signed file cannot be changed by a bot: the signature would break. The key
+      # holder must change and sign it (README.md, "Signing").
+      - name: Refuse to edit a signed file
+        if: needs.check.outputs.signed == 'true'
+        run: |
+          echo "::error::security.txt is signed. Extend Expires and sign it again by hand (README.md)."
+          exit 1
+      - name: Set the new Expires
+        env:
+          NEW: ${{ needs.check.outputs.new_expires }}
+        run: |
+          set -euo pipefail
+          [[ "$NEW" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.000Z$ ]] \
+            || { echo "::error::Unexpected new_expires: $NEW"; exit 1; }
+          [[ "$(grep -c '^Expires:' well-known/security.txt)" == 1 ]] \
+            || { echo "::error::security.txt must have exactly one Expires line"; exit 1; }
+          sed -i -E "s/^Expires:.*/Expires: ${NEW}/" well-known/security.txt
+          git diff
+      - name: Create or update pull request
+        id: pr
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          branch: extend-expiry
+          add-paths: well-known/security.txt
+          labels: security-txt-expiry
+          sign-commits: true      # required: main only accepts signed commits
+          delete-branch: true
+          commit-message: "Extend security.txt Expires to ${{ needs.check.outputs.new_expires }}"
+          title: "Extend security.txt Expires to ${{ needs.check.outputs.new_expires }}"
+          body: |
+            `Expires` in `security.txt` is **${{ needs.check.outputs.expires }}**, ${{ needs.check.outputs.expires_days }} days from now.
+            This pull request moves it to **${{ needs.check.outputs.new_expires }}**.
+
+            Deploys are blocked when fewer than ${{ needs.check.outputs.block_days }} days are left. **This pull request is not merged automatically.**
+            `Expires` exists so that the content is reviewed regularly. Before you approve and merge, check:
+
+            - [ ] `Contact: mailto:soc@nav.no` still reaches the SOC, and is monitored
+            - [ ] The `Canonical` lines still match the hosts that serve or redirect to this file
+            - [ ] `Encryption` points to the current key, and the key is not about to expire (see the daily check)
+            - [ ] `Hiring` and any other URLs still work
+            - [ ] PR checks are green
+
+            Opened by `daily-check.yaml`.
+
+  key-expiry:
+    name: Key expiry issue
+    needs: check
+    if: needs.check.outputs.renew_key == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      created: ${{ steps.issue.outputs.created }}
+    steps:
+      - name: Open or update the issue
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DAYS: ${{ needs.check.outputs.key_expires_days }}
+          WHEN: ${{ needs.check.outputs.key_expires }}
+          FPR: ${{ needs.check.outputs.key_fingerprint }}
+          BLOCK: ${{ needs.check.outputs.block_days }}
+        run: |
+          set -euo pipefail
+          title="OpenPGP key for security.txt expires ${WHEN%%T*}"
+          body="The encryption key in \`well-known/gpg-key.txt\` (\`${FPR}\`) expires **${WHEN}**, ${DAYS} days from now.
+
+          Deploys are blocked when fewer than ${BLOCK} days are left. Researchers cannot encrypt reports to an expired key.
+
+          Only the key holder can fix this (README.md, \"Extending the OpenPGP key\"):
+          1. \`gpg --quick-set-expire ${FPR} 1y\` and \`gpg --quick-set-expire ${FPR} 1y '*'\`
+          2. \`gpg --armor --export ${FPR} > well-known/gpg-key.txt\`
+          3. Signed commit, pull request, review, merge. The merge deploys the new key.
+
+          Updated daily by \`daily-check.yaml\`. Close this issue when the new key is in prod."
+          number="$(gh issue list -R "$REPO" --state open --label gpg-key-expiry --json number --jq '.[0].number // empty')"
+          if [[ -n "$number" ]]; then
+            gh issue edit "$number" -R "$REPO" --title "$title" --body "$body"
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          else
+            gh issue create -R "$REPO" --title "$title" --body "$body" --label gpg-key-expiry
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  notify:
+    name: Slack
+    needs: [check, live, extend-expiry, key-expiry]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Post only when a person needs to act: a failure, a new PR or issue, or a
+      # reminder at 30, 14, 7, 3 and 1 days left (and every day once expired).
+      - name: Post what needs attention
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          R_CHECK: ${{ needs.check.result }}
+          R_LIVE: ${{ needs.live.result }}
+          R_EXTEND: ${{ needs.extend-expiry.result }}
+          R_KEY: ${{ needs.key-expiry.result }}
+          EXP_DAYS: ${{ needs.check.outputs.expires_days }}
+          KEY_DAYS: ${{ needs.check.outputs.key_expires_days }}
+          BLOCK: ${{ needs.check.outputs.block_days }}
+          PR_OP: ${{ needs.extend-expiry.outputs.operation }}
+          PR_NUM: ${{ needs.extend-expiry.outputs.number }}
+          ISSUE_CREATED: ${{ needs.key-expiry.outputs.created }}
+        run: |
+          reminder() { [[ "$1" =~ ^(30|14|7|3|1|0|-[0-9]+)$ ]]; }
+          lines=()
+          [[ "$R_CHECK" == success ]] || lines+=("❌ security.txt or the key has errors (check failed)")
+          [[ "$R_LIVE" == success ]]  || lines+=("❌ A live URL does not serve the current security.txt")
+          [[ "$R_EXTEND" == failure ]] && lines+=("❌ Could not open the pull request to extend Expires")
+          [[ "$R_KEY" == failure ]]    && lines+=("❌ Could not open the key expiry issue")
+          [[ "$PR_OP" == created ]]    && lines+=("🔔 Expires is ${EXP_DAYS} days ahead. Please review PR #${PR_NUM}")
+          [[ "$PR_OP" != created && -n "$EXP_DAYS" ]] && reminder "$EXP_DAYS" \
+                                       && lines+=("⏰ Expires is ${EXP_DAYS} days ahead. Deploys stop at ${BLOCK}.")
+          [[ "$ISSUE_CREATED" == true ]] && lines+=("🔑 The OpenPGP key expires in ${KEY_DAYS} days. An issue has been opened.")
+          [[ "$ISSUE_CREATED" != true && -n "$KEY_DAYS" ]] && reminder "$KEY_DAYS" \
+                                       && lines+=("⏰ The OpenPGP key expires in ${KEY_DAYS} days. Deploys stop at ${BLOCK}.")
+          if [[ ${#lines[@]} -eq 0 ]]; then echo "Nothing to report."; exit 0; fi
+          msg="security.txt daily check:"
+          for l in "${lines[@]}"; do msg+=$'\n'"$l"; done
+          scripts/notify_slack.sh "${msg}"$'\n'"${RUN_URL}"
