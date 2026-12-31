@@ -54,7 +54,7 @@ The log contains personal data (IP addresses, user agents). Its purpose is secur
 
 ## How changes reach prod
 
-All changes go through pull requests to `main`, with signed commits and green checks. Changes from people need one approval from `nais-team-isoc`. A merge deploys to dev, then to prod, and the live URLs are verified after each step.
+All changes go through pull requests to `main`, with signed commits and green checks. Changes from people need one approval from `isoc`. A merge deploys to dev, then to prod, and the live URLs are verified after each step.
 
 New base image digests are the only exception: they are merged and deployed every night without a person, but only if the image is signed by Chainguard and every check passes. See [auto-update.md](auto-update.md).
 

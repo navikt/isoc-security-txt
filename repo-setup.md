@@ -6,7 +6,7 @@ One-time setup of `navikt/isoc-security-txt`, in order. Most steps are `gh` comm
 
 | You need | For |
 |----------|-----|
-| `gh` logged in (`gh auth status`) as an admin of the repository. For the team access in step 7, also a maintainer of `nais-team-isoc` (scope `admin:org`) | Everything below |
+| `gh` logged in (`gh auth status`) as an admin of the repository. For the team access in step 7, also a maintainer of `isoc` (scope `admin:org`) | Everything below |
 | An owner of the `navikt` organisation | Creating and installing the GitHub App (step 3) |
 | Access to team `isoc` in [NAIS Console](https://console.nav.cloud.nais.io) | Authorizing deploys (step 5) |
 | Permission to add Slack apps (or a Slack admin) | The webhook (step 6) |
@@ -134,7 +134,7 @@ gh repo edit "$REPO" \
   --enable-wiki=false --enable-projects=false --enable-discussions=false
 
 # Team access (CODEOWNERS needs the team to have write access)
-gh api -X PUT "orgs/navikt/teams/nais-team-isoc/repos/$REPO" -f permission=maintain
+gh api -X PUT "orgs/navikt/teams/isoc/repos/$REPO" -f permission=maintain
 
 # Secret scanning with push protection, Dependabot alerts and security updates
 gh api -X PATCH "repos/$REPO" --input - <<'EOF'
