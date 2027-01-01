@@ -1,0 +1,7 @@
+Contact: mailto:soc@nav.no
+Expires: 2027-11-30T23:00:00.000Z
+Encryption: https://www.nav.no/.well-known/gpg-key.txt
+Preferred-Languages: no, en
+Canonical: https://www.nav.no/.well-known/security.txt
+Canonical: https://nav.no/.well-known/security.txt
+Hiring: https://detsombetyrnoe.no/

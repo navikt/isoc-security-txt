@@ -1,0 +1,6 @@
+# Never commit private keys or local GnuPG data
+*.key
+*secret*.asc
+.gnupg/
+__pycache__/
+.venv/

@@ -1,0 +1,5 @@
+# Python packages used by scripts/check_security_txt.py. Pinned with hashes
+# in requirements.txt, updated by Dependabot (pip ecosystem, directory /scripts):
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o scripts/requirements.txt scripts/requirements.in
+sectxt==0.9.8          # RFC 9116 validator
+PyYAML==6.0.5          # safe_load of the NAIS manifests (ingress check)

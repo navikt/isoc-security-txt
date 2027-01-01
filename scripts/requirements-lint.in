@@ -1,0 +1,5 @@
+# Lint tools used by the "Lint" job in pr-check.yaml. Pinned with hashes in
+# requirements-lint.txt, updated by Dependabot (pip ecosystem, directory /scripts):
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o scripts/requirements-lint.txt scripts/requirements-lint.in
+zizmor==1.33.1          # GitHub Actions security audit
+shellcheck-py==0.12.0.1   # Shell scripts (bundles shellcheck)

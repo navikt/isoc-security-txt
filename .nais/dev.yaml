@@ -1,0 +1,43 @@
+apiVersion: nais.io/v1alpha1
+kind: Application
+metadata:
+  name: security-txt
+  namespace: isoc
+  labels:
+    team: isoc
+spec:
+  port: 8080
+  # ekstern.dev.nav.no is reachable from the internet, so the deploy workflow can test it.
+  ingresses:
+    - https://security-txt.ekstern.dev.nav.no/.well-known/security.txt
+    - https://security-txt.ekstern.dev.nav.no/.well-known/gpg-key.txt
+
+  accessPolicy:
+    inbound:
+      rules: []
+    outbound:
+      rules: []
+
+  liveness:
+    path: /isalive
+    initialDelay: 2
+    periodSeconds: 10
+
+  readiness:
+    path: /isready
+    initialDelay: 2
+    periodSeconds: 10
+
+  prometheus:
+    enabled: false
+
+  replicas:
+    min: 1
+    max: 1
+
+  resources:
+    limits:
+      memory: "64Mi"
+    requests:
+      cpu: "10m"
+      memory: "32Mi"

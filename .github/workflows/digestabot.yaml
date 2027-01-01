@@ -1,0 +1,122 @@
+# Nightly check for a new digest behind the pinned base image tag (Chainguard rebuilds
+# daily). Opens or updates the PR "update-digests" and merges it WITHOUT a human review
+# when, and only when, every required check is green:
+#   - Digest PR guard: the diff changes nothing but the digest on the FROM line
+#   - Build and smoke test: the new image is signed by Chainguard (cosign), builds and
+#     passes the smoke test
+#   - Lint, security.txt
+# The merge starts main.yaml, which deploys to dev and prod.
+#
+# The pull request is opened and merged by the GitHub App "isoc-security-txt-bot", not by
+# GITHUB_TOKEN: pull requests and merges made with GITHUB_TOKEN start no workflows.
+# The App's key is only available in the environment "bot", which only allows main.
+# Digestabot creates its commit through the GitHub API with sign-commits, so the commit
+# is signed by GitHub and passes the required_signatures rule on main.
+# How it all fits together, and the one-time setup: auto-update.md.
+name: Image digest update
+on:
+  schedule:
+    - cron: "13 2 * * *"   # nightly 02:13 UTC (03:13 / 04:13 Oslo)
+  workflow_dispatch:       # run now, e.g. for a critical CVE: gh workflow run digestabot.yaml
+
+permissions: {}
+
+concurrency:
+  group: digestabot
+  cancel-in-progress: false
+
+jobs:
+  digestabot:
+    name: Update and merge image digests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: bot
+    permissions:
+      contents: read
+    steps:
+      - name: Get a token for the bot App
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-contents: write        # push the PR branch, merge
+          permission-pull-requests: write   # open/update/merge the PR
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No "team" input: the nginx image is public (cgr.dev), so no login to Nav's GAR.
+      - uses: navikt/digestabot@3302a753e533ceb9ec216de7f78345436cd636e3 # v1.2
+        id: digestabot
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          labels-for-pr: digestabot
+          branch-for-pr: update-digests
+          title-for-pr: "Update base image digests"
+          commit-message: "Update base image digests"
+          description-for-pr: |
+            Chainguard has rebuilt the nginx base image.
+
+            This pull request is merged automatically by `digestabot.yaml` when all required
+            checks are green, including *Digest PR guard* (only the digest changed) and the
+            cosign signature check in *Build and smoke test*. The merge deploys to dev and prod.
+
+            If a check fails, the pull request stays open and a message is posted to Slack.
+
+      - name: Wait for all checks, then merge
+        id: merge
+        if: steps.digestabot.outputs.pull_request_number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.digestabot.outputs.pull_request_number }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::Invalid PR number"; exit 1; }
+
+          # The pull request must be exactly what this workflow expects.
+          info="$(gh pr view "$PR" -R "$REPO" \
+            --json headRefName,baseRefName,headRefOid,isCrossRepository,author,files,state)"
+          head_sha="$(jq -r .headRefOid <<< "$info")"
+          jq -e --arg app "$APP_SLUG" '
+               .state == "OPEN"
+            and .headRefName == "update-digests"
+            and .baseRefName == "main"
+            and .isCrossRepository == false
+            and (.author.login == ("app/" + $app) or .author.login == ($app + "[bot]"))
+            and ([.files[].path] == ["Dockerfile"])' <<< "$info" > /dev/null \
+            || { echo "::error::Pull request #$PR is not a plain Digestabot PR. Not merging."; jq . <<< "$info"; exit 1; }
+
+          # Wait until every check on the pull request has finished (max ~35 min). All four
+          # PR check jobs are required, so "all checks" is at least "all required checks".
+          # gh pr checks exits 0 = all passed, 8 = pending, 1 = failed or none reported yet.
+          for _ in $(seq 1 70); do
+            rc=0; out="$(gh pr checks "$PR" -R "$REPO" 2>&1)" || rc=$?
+            if [[ $rc -eq 0 ]]; then break; fi
+            if [[ $rc -eq 8 ]] || grep -qi 'no .*checks reported' <<< "$out"; then
+              sleep 30; continue
+            fi
+            echo "$out"
+            echo "::error::Checks failed on #$PR. Not merging."
+            exit 1
+          done
+          [[ $rc -eq 0 ]] || { echo "::error::Timed out waiting for checks on #$PR"; exit 1; }
+
+          # Merge exactly the commit that was checked. GitHub enforces the required checks
+          # again on merge; the App can only bypass the review requirement.
+          gh pr merge "$PR" -R "$REPO" --merge --match-head-commit "$head_sha"
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+          echo "Merged #$PR (\`${head_sha}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Slack on failure
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR: ${{ steps.digestabot.outputs.pull_request_number }}
+        run: |
+          scripts/notify_slack.sh "❌ security.txt: the nightly base image update was not merged${PR:+ (PR #$PR)}. The pull request needs a person.
+          ${RUN_URL}"
