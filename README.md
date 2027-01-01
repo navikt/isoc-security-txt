@@ -106,7 +106,7 @@ Use this when your app runs on NAIS prod-gcp. It is the preferred option.
 ### For both options
 
 * Only public hosts. The `Canonical` lines are public and list every host.
-* The PR check rejects an ingress without a matching `Canonical`. The daily check catches a `Canonical` URL that no longer serves the file.
+* The PR check rejects an ingress that is not exactly one of the two file paths (so this app can never take over another path on your host), and an ingress without a matching `Canonical`. The daily check catches a `Canonical` URL that no longer serves the file.
 * To stop, remove the `Canonical` line (and the ingress, for b) in a pull request.
 * Do **not** copy the file into your own app. A copy is not updated when `Expires`, the contact or the key changes.
 

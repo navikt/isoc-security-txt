@@ -55,7 +55,7 @@ jobs:
         id: check
         run: |
           "$RUNNER_TEMP/venv/bin/python" scripts/check_security_txt.py \
-            --report-only --manifest .nais/prod.yaml
+            --report-only --manifest .nais/prod.yaml --ingress-manifest .nais/dev.yaml
 
   live:
     name: Check live URLs

@@ -23,7 +23,7 @@ Runs on every pull request to `main`. It pushes and deploys nothing. **All five 
 | Job | Steps |
 |-----|-------|
 | **Lint** | `hadolint` on the `Dockerfile` (fails on warnings, including an unpinned base image) · `actionlint` on all workflows (syntax, expressions, embedded shell via shellcheck) · `zizmor` on `.github/` (workflow security: injection, permissions, credentials, unpinned actions) · `shellcheck` on `scripts/*.sh` · no private key block (`-----BEGIN … PRIVATE KEY`) anywhere in the repository |
-| **security.txt** | `scripts/check_security_txt.py --manifest .nais/prod.yaml` (see [the check script](#scriptscheck_security_txtpy)) |
+| **security.txt** | `scripts/check_security_txt.py --manifest .nais/prod.yaml --ingress-manifest .nais/dev.yaml` (see [the check script](#scriptscheck_security_txtpy)) |
 | **Build and smoke test** | `cosign verify` of the base image against Chainguard's release workflow identity · `docker build` · run with NAIS-like restrictions (non-root, read-only root file system, `/tmp` only, no capabilities, 64 MiB) · `scripts/smoke_test.sh container` · `scripts/check_access_log.py` on the container log |
 | **Digest PR guard** | On the branch `update-digests` only: `scripts/verify_digest_pr.sh` (only the digest on `FROM` lines changed). Other pull requests pass. |
 | **Signed commits** | Every commit in the pull request has a verified signature (see [Signed commits](#signed-commits)) |
@@ -57,7 +57,7 @@ Every night, Digestabot opens or updates the pull request **Update base image di
 
 | Job | Does |
 |-----|------|
-| Check expiry | `check_security_txt.py --report-only`: reports the days left on `Expires` and on the key, and decides from `config/security-txt.env` whether to renew. Fails only on structural errors (an invalid file, a missing key). |
+| Check expiry | `check_security_txt.py --report-only` (with both manifests): reports the days left on `Expires` and on the key, and decides from `config/security-txt.env` whether to renew. Fails only on structural errors (an invalid file, a missing key). |
 | Check live URLs | `smoke_test.sh live .nais/prod.yaml --with-redirects`: every prod ingress, and every `Canonical` URL that is not an ingress (subdomains that redirect to us), returns exactly the `security.txt` in `main`. |
 | Propose a new Expires | If `Expires` has fewer than `RENEW_DAYS` left: opens or updates the PR **Extend security.txt Expires to …** as the App, with a signed commit. A person must review and merge it. Never edits a signed file. |
 | Key expiry issue | If the key has fewer than `RENEW_DAYS` left: opens the issue **OpenPGP key for security.txt expires …**, or updates the existing one (label `gpg-key-expiry`). |
@@ -82,7 +82,8 @@ Used by the PR check, `main.yaml` and the daily check. Python, with the validato
 | File | Larger than 32 KiB, not UTF-8, or contains `PRIVATE KEY` |
 | Key | Not exactly one public key block, a secret key, more than one key, revoked or expired, no valid encryption (sub)key, or the encryption key has fewer than `BLOCK_DAYS` left (not with `--report-only`). Warnings: no expiry date, DSA/Elgamal, RSA below 3072 bits, no user ID matching the `Contact` address. |
 | Signature | `security.txt` is clearsigned, but the signature is not a valid signature by the key in `gpg-key.txt` |
-| Manifest (`--manifest`) | An ingress routes anything but the two files, a `…/security.txt` ingress has no matching `Canonical`, or the `Encryption` URL is not an ingress |
+| Ingresses (`--manifest`, `--ingress-manifest`) | An ingress is not exactly `https://<host>/.well-known/security.txt` or `https://<host>/.well-known/gpg-key.txt`: a host root, a directory, another file, a sub-path such as `/minside/.well-known/…`, `http://`, a port, a query string or a trailing slash. Also: an ingress listed twice, a manifest that cannot be parsed as one NAIS `Application` with `spec.ingresses`, or an ingress list not written as a plain block list (`    - https://…`, one per line), which `smoke_test.sh` depends on. This makes sure the app can never take a path away from another app. |
+| Prod manifest only (`--manifest`) | A `…/security.txt` ingress has no matching `Canonical`, or the `Encryption` URL is not an ingress |
 
 In GitHub Actions it writes annotations, a summary table, and step outputs (`expires_days`, `key_expires_days`, `renew_expires`, `renew_key`, `new_expires`, …) that the daily check uses.
 

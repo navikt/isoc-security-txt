@@ -57,7 +57,8 @@ jobs:
       # (config/security-txt.env).
       - name: Check security.txt, the key and the prod manifest
         run: |
-          "$RUNNER_TEMP/venv/bin/python" scripts/check_security_txt.py --manifest .nais/prod.yaml
+          "$RUNNER_TEMP/venv/bin/python" scripts/check_security_txt.py \
+            --manifest .nais/prod.yaml --ingress-manifest .nais/dev.yaml
 
   build:
     name: Build and push image

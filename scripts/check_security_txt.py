@@ -10,6 +10,9 @@ Checks:
   4. The key is not revoked or expired, has a usable encryption key, and the encryption
      key stays valid at least BLOCK_DAYS days ahead.
   5. If security.txt is signed (clearsigned), the signature is valid and made by that key.
+  6. Every ingress in the NAIS manifests (--manifest, --ingress-manifest) is
+     https://<host>/.well-known/security.txt or https://<host>/.well-known/gpg-key.txt,
+     exactly. For the prod manifest, the ingresses also match Canonical and Encryption.
 
 Thresholds (BLOCK_DAYS, RENEW_DAYS, EXTEND_DAYS) come from config/security-txt.env.
 
@@ -34,7 +37,9 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import yaml
 from sectxt import Parser
 
 SIGNED_HEADER = "-----BEGIN PGP SIGNED MESSAGE-----"
@@ -318,32 +323,89 @@ def check_key(path: Path, min_days: int, report_only: bool, security_txt: str | 
 # NAIS manifest vs. security.txt
 # ---------------------------------------------------------------------------
 
+# The only paths this app serves. An ingress for anything else could take a path away
+# from another app on the same host (NAIS routes the longest matching path).
+ALLOWED_INGRESS_PATHS = ("/.well-known/security.txt", "/.well-known/gpg-key.txt")
+
+
 def manifest_ingresses(path: Path) -> list[str]:
-    """The ingress URLs in a NAIS manifest (list items under spec.ingresses)."""
-    text = path.read_text(encoding="utf-8")
-    block = re.search(r"^  ingresses:\n((?:    - .*\n|\s*#.*\n|\s*\n)+)", text, re.MULTILINE)
-    if not block:
-        return []
-    return re.findall(r"^    - (https://\S+)", block.group(1), re.MULTILINE)
+    """The ingress URLs in a NAIS manifest (spec.ingresses), parsed as YAML.
+
+    Raises ValueError when the file is not a single NAIS Application, or when
+    spec.ingresses is missing or not a list of strings. A manifest that cannot be read
+    must fail the check, never pass it with zero ingresses.
+    """
+    docs = [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d is not None]
+    if len(docs) != 1 or not isinstance(docs[0], dict):
+        raise ValueError("expected exactly one YAML document")
+    doc = docs[0]
+    if doc.get("kind") != "Application":
+        raise ValueError(f"expected kind: Application, found {doc.get('kind')!r}")
+    ingresses = (doc.get("spec") or {}).get("ingresses")
+    if not isinstance(ingresses, list) or not ingresses:
+        raise ValueError("spec.ingresses is missing, empty or not a list")
+    if not all(isinstance(u, str) for u in ingresses):
+        raise ValueError("every item in spec.ingresses must be a URL string")
+    return ingresses
 
 
-def check_manifest(path: Path, security_txt: str | None, report: Report) -> None:
-    if security_txt is None:
-        return
+def ingress_problem(url: str) -> str | None:
+    """Why an ingress URL is not allowed for this app, or None if it is."""
+    try:
+        u = urlsplit(url)
+        port = u.port
+    except ValueError:
+        return "is not a valid URL"
+    if u.scheme != "https":
+        return "must use https://"
+    if not u.hostname or u.username or u.password or port is not None:
+        return "must be https://<host>/<path>, without user, password or port"
+    if u.query or u.fragment or url.endswith(("?", "#")):
+        return "must not have a query string or fragment"
+    if u.path not in ALLOWED_INGRESS_PATHS:
+        return ("must have exactly the path " + " or ".join(ALLOWED_INGRESS_PATHS)
+                + f", not {u.path or '/'!r}")
+    return None
+
+
+def check_ingresses(path: Path, report: Report) -> list[str] | None:
+    """Every ingress routes exactly one of the two files, from the root of its host."""
     file = str(path)
     try:
         ingresses = manifest_ingresses(path)
-    except OSError as exc:
-        report.error(f"Cannot read {path}: {exc}", file)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        report.error(f"Cannot read the ingresses in {path}: {exc}", file)
+        return None
+    for url in ingresses:
+        problem = ingress_problem(url)
+        if problem:
+            report.error(f"Ingress {url} {problem}. This app may only receive its own two "
+                         "files, so it can never take a path away from another app.", file)
+    # scripts/smoke_test.sh reads the same list without a YAML parser (awk), so the
+    # list must be written in the one layout it understands.
+    text = path.read_text(encoding="utf-8")
+    block = re.search(r"^  ingresses:\n((?:    - .*\n|[ \t]*#.*\n|[ \t]*\n)+)", text, re.MULTILINE)
+    simple = re.findall(r"^    - (\S+)", block.group(1), re.MULTILINE) if block else []
+    if simple != ingresses:
+        report.error("Write spec.ingresses as a block list: '  ingresses:' followed by one "
+                     "'    - https://…' line per ingress (scripts/smoke_test.sh depends on it)",
+                     file)
+    dupes = sorted({u for u in ingresses if ingresses.count(u) > 1})
+    for url in dupes:
+        report.error(f"Ingress {url} is listed more than once", file)
+    return ingresses
+
+
+def check_manifest(path: Path, security_txt: str | None, report: Report) -> None:
+    """Ingress rules, plus: prod ingresses match Canonical and Encryption in security.txt."""
+    ingresses = check_ingresses(path, report)
+    if ingresses is None or security_txt is None:
         return
+    file = str(path)
     canonical = set(re.findall(r"^Canonical:[ \t]*(\S+)", security_txt,
                                flags=re.MULTILINE | re.IGNORECASE))
-    allowed = ("/.well-known/security.txt", "/.well-known/gpg-key.txt")
     for url in ingresses:
-        if not url.endswith(allowed):
-            report.error(f"Ingress {url} is not one of the two files this app serves. Route "
-                         "only exact file paths to this app.", file)
-        elif url.endswith("/.well-known/security.txt") and url not in canonical:
+        if urlsplit(url).path == "/.well-known/security.txt" and url not in canonical:
             report.error(f"Ingress {url} has no matching 'Canonical: {url}' in security.txt",
                          "well-known/security.txt")
     enc = re.findall(r"^Encryption:[ \t]*(\S+)", security_txt, flags=re.MULTILINE | re.IGNORECASE)
@@ -386,7 +448,10 @@ def main() -> int:
     ap.add_argument("--report-only", action="store_true",
                     help="report expiry days, do not fail on them")
     ap.add_argument("--manifest", type=Path, default=None,
-                    help="NAIS manifest whose ingresses must match Canonical/Encryption")
+                    help="prod NAIS manifest: ingress rules, and ingresses must match "
+                         "Canonical/Encryption in security.txt")
+    ap.add_argument("--ingress-manifest", type=Path, action="append", default=[],
+                    help="other NAIS manifest (e.g. dev): ingress rules only. Repeatable.")
     ap.add_argument("--json", action="store_true", help="print the result as JSON")
     args = ap.parse_args()
 
@@ -398,6 +463,8 @@ def main() -> int:
     check_key(args.key, min_days, args.report_only, txt, report)
     if args.manifest:
         check_manifest(args.manifest, txt, report)
+    for m in args.ingress_manifest:
+        check_ingresses(m, report)
 
     # Decisions for the daily workflow.
     renew = cfg["RENEW_DAYS"]

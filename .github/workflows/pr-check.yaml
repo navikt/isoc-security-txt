@@ -81,10 +81,13 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: \
             -r scripts/requirements.txt
       # RFC 9116 (sectxt), Expires and key valid >= BLOCK_DAYS (config/security-txt.env),
-      # signature (if signed), ingresses in prod.yaml match Canonical and Encryption.
+      # signature (if signed). Every ingress in prod.yaml and dev.yaml is exactly
+      # https://<host>/.well-known/security.txt or /gpg-key.txt, so this app can never
+      # take a path away from another app. Prod ingresses match Canonical and Encryption.
       - name: Check security.txt, the key and the prod manifest
         run: |
-          "$RUNNER_TEMP/venv/bin/python" scripts/check_security_txt.py --manifest .nais/prod.yaml
+          "$RUNNER_TEMP/venv/bin/python" scripts/check_security_txt.py \
+            --manifest .nais/prod.yaml --ingress-manifest .nais/dev.yaml
 
   build:
     name: Build and smoke test
